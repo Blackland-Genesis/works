@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The descent</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The descent: a game for the three controls a consumer EEG really gives.
+     Eyes closed (alpha) gathers light. A blink releases it. A jaw clench brakes.
+     It listens to the bench on the BroadcastChannel named "eeg" and falls back to the keyboard.
+     One file, nothing fetched from anywhere. A game, not a measurement of anyone. -->
+<style>
+:root{--hi:#f2f2f2;--mid:#9a9a9a;--lo:#5c5c5c;--line:#2a2a2a;--acc:#9fe09a;--amber:#e0b46a}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;overflow:hidden;color:var(--mid);font-family:Inter,'Segoe UI',sans-serif;cursor:crosshair}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#no{position:fixed;inset:0;display:none;align-items:center;justify-content:center;text-align:center;font:13px/1.9 'Noto Sans Mono','Cascadia Mono',Consolas,monospace;letter-spacing:.14em;color:var(--mid);padding:40px;text-transform:uppercase}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="no">This page needs WebGL, which this browser did not provide.</div>
+
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+uniform vec2 uRes;
+uniform float uTime, uDepth, uLamp, uReach, uDark, uPulseAge, uPulseAmp, uShut, uHurt, uGlow, uRoll;
+uniform vec2 uOff;
+uniform vec4 uThroat;                       // z and tightness of the next two narrowings
+
+float hash(vec3 p){ p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float noise(vec3 x){
+  vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 4; i++){ s += a * noise(p); p = p * 2.03 + 7.1; a *= 0.5; } return s; }
+
+vec2 path(float z){ return vec2(sin(z * 0.045) * 2.0 + sin(z * 0.017 + 1.3) * 2.8, cos(z * 0.038 + 0.6) * 1.8 + sin(z * 0.021) * 2.2); }
+float throat(float z, vec2 t){ float d = (z - t.x) / 1.7; return 1.0 - t.y * exp(-d * d); }
+float radius(float z){
+  float r = 2.75 + 0.35 * sin(z * 0.21) + 0.22 * sin(z * 0.083 + 2.0);
+  r *= throat(z, uThroat.xy) * throat(z, uThroat.zw);
+  r += smoothstep(228.0, 246.0, z) * 26.0;                 // the shaft ends in a room with no walls in reach
+  return r;
+}
+// which bed of rock a point is in: the beds are tilted and bent a little
+float bedOf(vec3 p, vec2 q, float a){ return p.z * 0.46 + noise(vec3(q * 0.5, p.z * 0.3)) * 1.5 + 0.2 * sin(a * 2.0 + p.z * 0.17); }
+/* The wall: beds of stone that each stand out by a different amount, with a lip at the top of every bed,
+   cut by upright joints, and roughened. */
+float relief(vec3 p, vec2 q, float a){
+  float bz = bedOf(p, q, a), beds = fract(bz), id = floor(bz);
+  float lip = smoothstep(0.0, 0.18, beds) * (1.0 - smoothstep(0.42, 1.0, beds));
+  float stand = 0.25 + 0.75 * hash(vec3(id, 3.0, 9.0));
+  float joints = pow(abs(sin(a * 4.0 + id * 2.4 + bz * 0.3)), 8.0);
+  return lip * (0.50 * stand - 0.13 * joints) + noise(p * 1.7 + 5.0) * 0.34 + noise(p * 4.6 + 9.0) * 0.09;
+}
+float map(vec3 p){
+  vec2 q = p.xy - path(p.z);
+  float a = atan(q.y, q.x);
+  float r = radius(p.z) + 0.26 * sin(3.0 * a + p.z * 0.31) + 0.12 * sin(5.0 * a - p.z * 0.6 + 1.7);
+  return r - length(q) - relief(p, q, a) + 0.36;
+}
+float mapFine(vec3 p){ return map(p) - fbm(p * 7.5) * 0.045; }
+
+// things adrift in the water, lit by the lamp as they pass
+float snow(vec2 uv, float depth){
+  float s = 0.0;
+  for (int i = 0; i < 6; i++){
+    float fi = float(i), d = fract(fi * 0.1667 + depth * 0.05), sc = mix(26.0, 1.1, d * d);
+    vec2 g = uv * sc + fi * 17.3, id = floor(g), f = fract(g) - 0.5;
+    float h = hash(vec3(id, fi));
+    vec2 o = (vec2(hash(vec3(id, fi + 3.0)), hash(vec3(id, fi + 7.0))) - 0.5) * 0.7;
+    float size = mix(0.028, 0.060, d * d * hash(vec3(id, fi + 11.0)));
+    s += step(0.925, h) * smoothstep(size, 0.0, length(f - o)) * smoothstep(0.0, 0.2, d) * smoothstep(1.0, 0.8, d) * mix(1.0, 0.07, d * d) * (0.35 + 0.65 * hash(vec3(id, fi + 5.0)));
+  }
+  return s;
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
+  float cr = cos(uRoll), sr = sin(uRoll);
+  vec2 ruv = vec2(uv.x * cr - uv.y * sr, uv.x * sr + uv.y * cr);
+  float z0 = uDepth;
+  vec3 ro = vec3(path(z0) + uOff, z0);
+  vec2 ahead = path(z0 + 5.0) - path(z0);
+  vec3 fw = normalize(vec3(ahead * 0.55 - uOff * 0.10, 5.0));
+  vec3 rt = normalize(cross(vec3(0.0, 1.0, 0.0), fw)), up = cross(fw, rt);
+  vec3 rd = normalize(fw + ruv.x * rt * 0.86 + ruv.y * up * 0.86);
+
+  float t = 0.05, d = 0.0; bool hit = false;
+  for (int i = 0; i < 128; i++){
+    d = map(ro + rd * t);
+    if (d < 0.0035 * t + 0.002){ hit = true; break; }
+    t += max(d * 0.55, 0.008 + 0.007 * t);                 // never crawl: a ray skimming a wall still makes headway
+    if (t > 80.0) break;
+  }
+  if (!hit && t < 80.0 && d < 0.012 * t) hit = true;       // out of steps but all but touching: shade it
+
+  vec3 lampCol = vec3(1.0, 0.86, 0.68), pulseCol = vec3(0.78, 1.0, 0.84), col = vec3(0.0);
+  vec3 water = vec3(2.9, 1.65, 2.05);                      // red is taken first, as it is under water
+  float pr = uPulseAge * 20.0;
+  float beam = mix(0.42, 1.0, smoothstep(1.6, 0.10, length(uv)));
+  if (hit){
+    vec3 p = ro + rd * t;
+    float eps = 0.010 + 0.0025 * t;                          // the slope of the wall from four samples at the corners of a tetrahedron
+    vec2 k = vec2(1.0, -1.0);
+    vec3 n = normalize(k.xyy * mapFine(p + k.xyy * eps) + k.yyx * mapFine(p + k.yyx * eps) + k.yxy * mapFine(p + k.yxy * eps) + k.xxx * mapFine(p + k.xxx * eps));
+    vec2 q = p.xy - path(p.z); float a = atan(q.y, q.x), bz = bedOf(p, q, a);
+    // stone
+    float tone = mix(hash(vec3(floor(bz) - 1.0, 1.0, 2.0)), hash(vec3(floor(bz), 1.0, 2.0)), smoothstep(0.0, 0.22, fract(bz)));   // one bed's colour runs into the next across the lip
+    vec3 alb = mix(vec3(0.20, 0.195, 0.19), vec3(0.44, 0.37, 0.29), tone * tone);
+    alb *= 0.62 + 0.62 * fbm(p * vec3(6.0, 6.0, 15.0));
+    alb *= 1.0 - 0.32 * smoothstep(0.55, 0.9, noise(vec3(q * 2.6, p.z * 0.16)));             // dark wet runs down the wall
+    alb = mix(alb, vec3(0.17, 0.25, 0.17), 0.55 * smoothstep(0.58, 0.8, noise(p * 0.9 + 20.0)) * smoothstep(0.3, 0.9, fract(bz)));   // growth under the lips
+    // light from a lamp held a little off the eye, so that edges throw thin shadows
+    vec3 lp = ro + rt * 0.42 - up * 0.34;
+    vec3 l = lp - p; float ld = length(l); l /= ld;
+    float diff = max((dot(n, l) + 0.30) / 1.30, 0.0);        // rough stone gives light back even when it is lit edge-on
+    float sh = 1.0;
+    float ao = clamp(0.15 + 0.85 * map(p + n * 0.22) / 0.22, 0.0, 1.0) * clamp(0.35 + 0.65 * map(p + n * 0.8) / 0.8, 0.0, 1.0);
+    vec3 hv = normalize(l - rd);
+    float spec = pow(max(dot(n, hv), 0.0), 34.0);
+    float glint = smoothstep(0.80, 0.93, noise(p * 46.0)) * pow(max(dot(n, hv), 0.0), 6.0);
+    vec3 att = exp(-(t / uReach) * water) / (0.90 + 0.050 * t * t);
+    vec3 lamp = lampCol * 3.3 * uLamp * beam * att;
+    col = alb * lamp * (diff * sh * ao + 0.05 * ao) + lamp * (spec * 0.35 * sh + glint * 0.9 * sh);
+    // the released light: a shell that travels down the shaft, and what it leaves behind
+    float bloom = smoothstep(0.0, 0.12, uPulseAge);          // it swells over a tenth of a second instead of bleaching one frame
+    float shell = exp(-pow((t - pr) / (2.0 + pr * 0.10), 2.0)) * uPulseAmp * exp(-uPulseAge * 0.5) * bloom;
+    float after = uPulseAmp * exp(-uPulseAge * 0.85) * exp(-t / 30.0) * step(t, pr + 3.0) * bloom;
+    col += alb * pulseCol * (diff * 0.9 + 0.35) * ao * (shell * 1.5 + after * 0.9) + pulseCol * (spec + glint) * shell * 0.7;
+    // amber growth around a narrowing: it gives its own faint light, so it is seen from far off
+    float na = max(uThroat.y * exp(-pow((p.z - uThroat.x) / 1.3, 2.0)), uThroat.w * exp(-pow((p.z - uThroat.z) / 1.3, 2.0)));
+    float dots = smoothstep(0.80, 0.90, noise(p * 27.0)) * smoothstep(0.42, 0.62, noise(p * 2.1 + 40.0));   // pin-points in patches, not paint
+    col += vec3(1.0, 0.60, 0.20) * na * dots * (3.2 * exp(-t * 0.05) + 0.8) * (0.7 + 0.3 * sin(uTime * 1.3 + p.z * 9.0));
+    col += vec3(1.0, 0.55, 0.18) * na * smoothstep(0.42, 0.75, noise(p * 2.1 + 40.0)) * 0.035 * exp(-t * 0.06);   // and the faint glow they give the rock
+  }
+  // water: some of the lamp comes back from everything in the beam
+  float back = 1.0 - exp(-min(t, 40.0) * 0.22);
+  col += lampCol * vec3(0.30, 0.78, 0.62) * back * 0.042 * uLamp * beam * beam;
+  col += pulseCol * exp(-pow((min(t, 80.0) - pr) / 5.0, 2.0)) * uPulseAmp * 0.06 * exp(-uPulseAge * 0.6);
+  col += lampCol * vec3(0.8, 1.0, 0.9) * snow(ruv, uDepth) * (0.24 * uLamp * beam + 0.4 * uPulseAmp * exp(-uPulseAge * 0.8));
+  // something lit, far below the last of the rock
+  col += vec3(0.40, 0.64, 0.54) * uGlow * exp(-length(uv) * 2.4) * 0.55;
+
+  // the dark: it comes in from the edges when the lamp is unsteady
+  vec2 nv = uv / vec2(uRes.x / uRes.y, 1.0);
+  float rr = length(nv);
+  float ink = fbm(vec3(nv * 2.4, uTime * 0.06)) * 0.62 + fbm(vec3(nv * 7.0 + 3.0, uTime * 0.10)) * 0.20;
+  float edge = 2.20 - uDark * 2.02;
+  float m = smoothstep(edge, edge + 0.13, rr + ink);
+  col += vec3(0.9, 0.12, 0.10) * uHurt * (0.10 + 0.5 * smoothstep(0.5, 1.3, rr));
+  col = mix(col, vec3(0.0), m);
+  float frays = fbm(vec3(nv * 11.0, uTime * 0.2));        // the edge of the dark is ragged, and only hints at colour
+  col += vec3(0.30, 0.18, 0.55) * smoothstep(0.055, 0.0, abs(rr + ink - edge - 0.01)) * 0.16 * smoothstep(0.35, 0.7, frays) * smoothstep(0.02, 0.2, uDark);
+  col *= 1.0 - 0.38 * rr * rr;                             // vignette
+  col *= mix(1.0, 0.03, uShut);                            // eyes shut
+  col = 1.0 - exp(-col * 1.55);                            // film shoulder
+  col = pow(col, vec3(0.92));
+  col += (hash(vec3(gl_FragCoord.xy, uTime * 60.0)) - 0.5) * 0.020;   // grain
+  gl_FragColor = vec4(max(col, 0.0), 1.0);
+}
+</script>
+
+<script>
+(function () {
+'use strict';
+var MONO = "'Noto Sans Mono','Cascadia Mono',Consolas,monospace", SANS = "Inter,'Segoe UI',sans-serif";
+var COL = { hi: '#f2f2f2', mid: '#9a9a9a', lo: '#5c5c5c', line: '#2a2a2a', acc: '#9fe09a', amber: '#e0b46a', red: '#ff7a8a', purple: '#b9a0ff' };
+var HASH = {}; location.hash.replace(/^#/, '').split('&').forEach(function (kv) { if (kv) { var p = kv.split('='); HASH[p[0]] = p.length > 1 ? p[1] : true; } });
+var DEMO = !!HASH.demo;
+var GOAL = 240;
+
+/* ------------------------------------------------------------------- WebGL */
+var glc = document.getElementById('gl'), hudc = document.getElementById('hud'), hud = hudc.getContext('2d');
+var gl = glc.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' }) || glc.getContext('experimental-webgl');
+if (!gl) { document.getElementById('no').style.display = 'flex'; return; }
+function shader(type, src) { var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
+var par = DEMO ? null : gl.getExtension('KHR_parallel_shader_compile');   // the demo waits instead, so that one screenshot of it always shows the shaft
+var prog = gl.createProgram(), fsh = shader(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent);
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'));
+gl.attachShader(prog, fsh);
+gl.linkProgram(prog);
+var buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+var U = {}, ready = false, failed = false, bootAt = performance.now(), readyMs = 0;
+/* The shader is long. The first time a browser meets it, the graphics driver can take several seconds to build it
+   (after that the browser keeps the result). Where the browser allows, ask without waiting, so the page can say what
+   it is doing instead of sitting black. */
+function programReady() {
+  if (ready) return true;
+  if (failed) return false;
+  if (par && !gl.getProgramParameter(prog, par.COMPLETION_STATUS_KHR)) return false;
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    failed = true;
+    var no = document.getElementById('no'); no.style.display = 'flex';
+    no.textContent = 'The picture could not be built on this graphics card. ' + String(gl.getProgramInfoLog(prog) || gl.getShaderInfoLog(fsh) || '').slice(0, 300);
+    return false;
+  }
+  gl.useProgram(prog);
+  var loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  ['uRes', 'uTime', 'uDepth', 'uLamp', 'uReach', 'uDark', 'uPulseAge', 'uPulseAmp', 'uShut', 'uHurt', 'uGlow', 'uRoll', 'uOff', 'uThroat'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+  ready = true; readyMs = performance.now() - bootAt;
+  return true;
+}
+
+var BEST = +HASH.scale || 0.75, W = 0, Hh = 0, dpr = 1, scale = BEST, slow = 0, fast = 0, fpsN = 0, fpsT = 0, fps = 0;
+function resize() {
+  W = window.innerWidth; Hh = window.innerHeight; dpr = Math.min(2, window.devicePixelRatio || 1);
+  glc.width = Math.max(2, Math.round(W * scale)); glc.height = Math.max(2, Math.round(Hh * scale));
+  hudc.width = Math.round(W * dpr); hudc.height = Math.round(Hh * dpr);
+  gl.viewport(0, 0, glc.width, glc.height);
+}
+window.addEventListener('resize', resize); resize();
+
+/* -------------------------------------------------------------- the shaft */
+function rng(seed) { var a = seed >>> 0; return function () { a |= 0; a = a + 0x6D2B79F5 | 0; var t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+var LINES = [
+  [6, 'THE CABLE PAYS OUT', 'KEEP THE LAMP STEADY'],
+  [24, 'CLOSE YOUR EYES TO GATHER LIGHT', 'OPEN THEM AND BLINK TO SPEND IT'],
+  [58, 'THE DARK LEANS IN WHEN THE LAMP SHAKES', 'A RELEASE OF LIGHT DRIVES IT BACK'],
+  [96, 'NOTHING DOWN HERE HAS SEEN A LIGHT BEFORE', ''],
+  [128, 'HALFWAY', 'THE SURFACE IS A RUMOUR'],
+  [168, 'IT IS QUIETER THAN IT SHOULD BE', ''],
+  [206, 'THE WALLS ARE FARTHER APART NOW', '']
+];
+var S, IN = { kbClosed: false, kbClench: false, queue: 0, lastMsg: -1e9, msg: null, blinks: -1, wasBlink: false, live: false, viaSim: false };
+function newRun() {
+  var r = rng(DEMO ? 7 : (Date.now() & 0xffffff)), th = [], z = 40 + r() * 6;
+  while (z < GOAL - 22) { th.push({ z: z, tight: 0.40 + 0.10 * r(), seen: false, passed: false }); z += 24 + r() * 11; }
+  S = { mode: 'title', t: 0, depth: 0, v: 0, calm: 0.15, charge: 0, dark: 0, hull: 1, off: [0, 0], vel: [0, 0], roll: 0,
+        pulseAge: 99, pulseAmp: 0, shut: 0, hurt: 0, lamp: 0.6, reach: 8, drop: 0,
+        throats: th, line: null, lineAt: -99, lineIdx: 0, hint: null, hintAt: -99, toldThroat: false,
+        stats: { pulses: 0, scrapes: 0, clean: 0, time: 0, trace: [], marks: [] }, end: null, endAt: 0, warnAt: 0, fullAt: -99, wasFull: false };
+}
+newRun();
+if (DEMO) { S.mode = 'run'; S.depth = 14; S.calm = 0.5; S.dark = 0.22; S.charge = 0.35; S.reach = 18; S.lineIdx = 1; S.t = 1; S.line = [LINES[0][1], LINES[0][2]]; S.lineAt = 0; }   // the demo opens already under way, so a single screenshot shows the game and not its title
+
+/* -------------------------------------------------------------------- sound */
+var ac = null, A = {}, muted = false;
+function audioStart() {
+  if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+  try {
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    A.master = ac.createGain(); A.master.gain.value = 0.55; A.master.connect(ac.destination);
+    var nb = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate), d = nb.getChannelData(0), i, last = 0;
+    for (i = 0; i < d.length; i++) { var w = Math.random() * 2 - 1; last = (last + 0.02 * w) / 1.02; d[i] = last * 3.2; }   // brown noise
+    A.noise = nb;
+    var o1 = ac.createOscillator(), o2 = ac.createOscillator(), g = ac.createGain(); o1.frequency.value = 46; o2.frequency.value = 46.6; g.gain.value = 0.16;
+    o1.connect(g); o2.connect(g); g.connect(A.master); o1.start(); o2.start(); A.drone = [o1, o2, g];
+    var ns = ac.createBufferSource(); ns.buffer = nb; ns.loop = true; var lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 240;
+    var wg = ac.createGain(); wg.gain.value = 0.5; ns.connect(lp); lp.connect(wg); wg.connect(A.master); ns.start(); A.water = wg;
+    var hs = ac.createBufferSource(); hs.buffer = nb; hs.loop = true; hs.playbackRate.value = 1.7; var bp = ac.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1900; bp.Q.value = 0.7;
+    var dg = ac.createGain(); dg.gain.value = 0; hs.connect(bp); bp.connect(dg); dg.connect(A.master); hs.start(); A.darkG = dg; A.darkF = bp;
+    var co = ac.createOscillator(), cg = ac.createGain(); co.type = 'sine'; co.frequency.value = 160; cg.gain.value = 0; co.connect(cg); cg.connect(A.master); co.start(); A.chargeO = co; A.chargeG = cg;
+    A.delay = ac.createDelay(1); A.delay.delayTime.value = 0.37; A.fb = ac.createGain(); A.fb.gain.value = 0.46; A.delay.connect(A.fb); A.fb.connect(A.delay); A.delay.connect(A.master);
+  } catch (e) { ac = null; }
+}
+function tone(f1, f2, dur, vol, echo, type) {
+  if (!ac || muted) return;
+  var t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain(); o.type = type || 'sine';
+  o.frequency.setValueAtTime(f1, t); o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + 0.012); g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+  o.connect(g); g.connect(A.master); if (echo) g.connect(A.delay); o.start(t); o.stop(t + dur + 0.05);
+}
+function scrapeSound(vol) {
+  if (!ac || muted) return;
+  var t = ac.currentTime, s = ac.createBufferSource(), bp = ac.createBiquadFilter(), g = ac.createGain();
+  s.buffer = A.noise; s.playbackRate.value = 2.4; bp.type = 'bandpass'; bp.frequency.value = 520; bp.Q.value = 1.2;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.7);
+  s.connect(bp); bp.connect(g); g.connect(A.master); g.connect(A.delay); s.start(t, Math.random()); s.stop(t + 0.75);
+}
+
+/* -------------------------------------------------------------- the signal */
+var bc = null, ctl = null;
+try {
+  bc = new BroadcastChannel('eeg'); ctl = new BroadcastChannel('eeg-control');
+  bc.onmessage = function (ev) {
+    var m = ev.data; if (!m || typeof m !== 'object' || !m.bands) return;
+    IN.msg = m; IN.lastMsg = performance.now();
+    if (typeof m.blinks === 'number') { if (IN.blinks >= 0 && m.blinks > IN.blinks) IN.queue += m.blinks - IN.blinks; IN.blinks = m.blinks; }
+    else { if (m.blink && !IN.wasBlink) IN.queue++; IN.wasBlink = !!m.blink; }
+  };
+} catch (e) { /* no channel in this browser: the keyboard still works */ }
+function sim(cmd, on) { if (ctl && IN.viaSim) { try { ctl.postMessage(on === undefined ? { cmd: cmd } : { cmd: cmd, on: on }); } catch (e) { /* closed */ } } }
+// 0 to 1 from a message: the bench's calibrated level when it sends one, otherwise from the alpha share alone
+function levelOf(m) { if (typeof m.alphaLevel === 'number') return Math.max(0, Math.min(1, m.alphaLevel)); return Math.max(0, Math.min(1, (m.alphaRel - 0.15) / 0.45)); }
+
+function press(what, down) {
+  if (what === 'closed') { if (IN.kbClosed !== down) { IN.kbClosed = down; sim('closed', down); } }
+  else if (what === 'clench') { if (IN.kbClench !== down) { IN.kbClench = down; sim('clench', down); } }
+  else if (what === 'blink' && down) { if (IN.viaSim) sim('blink'); else IN.queue++; }
+}
+var KEYS = { c: 'closed', arrowup: 'closed', j: 'clench', shift: 'clench', arrowdown: 'clench', ' ': 'blink', b: 'blink' };
+window.addEventListener('keydown', function (e) {
+  var k = e.key.toLowerCase();
+  audioStart();
+  if (k === 'm') { muted = !muted; if (A.master) A.master.gain.value = muted ? 0 : 0.55; return; }
+  if (k === 'f') { if (document.fullscreenElement) document.exitFullscreen(); else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen(); return; }
+  if (k === 'p' && S.mode === 'run') { S.mode = 'pause'; return; }
+  if (k === 'p' && S.mode === 'pause') { S.mode = 'run'; return; }
+  if (k === 'r' && S.mode !== 'title') { newRun(); return; }
+  if (KEYS[k]) { e.preventDefault(); if (!e.repeat) press(KEYS[k], true); }
+  else if (k === 'enter' && S.mode !== 'run') IN.queue++;
+});
+window.addEventListener('keyup', function (e) { var k = e.key.toLowerCase(); if (KEYS[k]) press(KEYS[k], false); });
+window.addEventListener('pointerdown', audioStart);
+window.addEventListener('blur', function () { press('closed', false); press('clench', false); });
+
+/* A player made of rules, for #demo: it shows the game alive without anyone at the keys. */
+function bot(dt) {
+  var nx = nextThroat(), dist = nx ? nx.z - S.depth : 999;
+  if (S.mode !== 'run') { if (S.t > 2.5 && S.mode === 'title') IN.queue++; if (S.mode === 'end' && S.t - S.endAt > 9) IN.queue++; return; }
+  if (S.t < 6) { press('closed', false); return; }           // let the opening seconds be seen before the rule-player shuts its eyes
+  press('clench', dist < 2.8 && dist > -0.3);
+  if (!IN.kbClosed && !bot.fire && S.charge < 0.8 && S.dark > 0.42 && dist > 15) press('closed', true);
+  if (IN.kbClosed && (S.charge > 0.86 || dist < 8.5)) { press('closed', false); bot.fire = S.t + 0.45; }
+  if (bot.fire && S.t > bot.fire) { bot.fire = 0; press('blink', true); }
+  if (!IN.kbClosed && !bot.fire && S.charge >= 0.8 && S.dark > 0.3) press('blink', true);
+}
+function nextThroat() { for (var i = 0; i < S.throats.length; i++) if (!S.throats[i].passed) return S.throats[i]; return null; }
+
+/* ------------------------------------------------------------------ a step */
+function say(a, b) { S.line = [a, b]; S.lineAt = S.t; }
+function hint(a) { S.hint = a; S.hintAt = S.t; }
+function release() {
+  var c = S.charge;
+  if (c < 0.06) { S.pulseAmp = 0.10; S.pulseAge = 0; tone(700, 500, 0.18, 0.05, false); return; }
+  S.pulseAmp = 0.25 + 1.05 * c; S.pulseAge = 0; S.dark = Math.max(0, S.dark - 0.62 * c); S.charge = 0; S.wasFull = false;
+  S.stats.pulses++; S.stats.marks.push([S.stats.time, 'p']);
+  tone(1050 - 300 * (1 - c), 240, 1.3, 0.10 + 0.16 * c, true); tone(120, 60, 0.9, 0.18 * c, false);
+}
+function finish(kind) {
+  S.mode = 'end'; S.end = kind; S.endAt = S.t; press('closed', false); press('clench', false);
+  if (kind === 'arrived') { tone(196, 196, 3.5, 0.10, true); tone(294, 294, 3.5, 0.07, true); tone(392, 392, 4.0, 0.05, true); }
+  else tone(110, 38, 2.2, 0.22, true, 'triangle');
+}
+function step(dt) {
+  S.t += dt;
+  var now = performance.now();
+  IN.live = now - IN.lastMsg < 1500; IN.viaSim = IN.live && IN.msg.source === 'sim';
+  if (DEMO && !self.GAME.still) bot(dt);
+  // the three controls
+  var target, clench, m = IN.msg;
+  if (IN.live) { target = levelOf(m); if (!IN.viaSim && IN.kbClosed) target = 1; clench = !!m.clench || (!IN.viaSim && IN.kbClench); }
+  else { target = IN.kbClosed ? 1 : 0.13 + 0.05 * Math.sin(S.t * 0.41) + 0.03 * Math.sin(S.t * 1.3); clench = IN.kbClench; }
+  S.calm += (target - S.calm) * (1 - Math.exp(-dt / (IN.live ? 0.35 : 0.9)));
+  var shutWant = IN.kbClosed ? 1 : 0;                          // at the keyboard, holding the key is closing your eyes: the screen goes with it
+  S.shut += (shutWant - S.shut) * (1 - Math.exp(-dt / 0.12));
+  var blinks = IN.queue; IN.queue = 0;
+
+  if (S.mode === 'title') { S.depth = 0; if (blinks) { S.mode = 'run'; S.t = 0; S.lineAt = -99; audioStart(); } lampNow(dt); return; }
+  if (S.mode === 'pause') return;
+  if (S.mode === 'end') { S.v *= Math.exp(-dt * 1.2); S.depth += S.v * dt; if (S.end !== 'arrived') { S.lamp *= Math.exp(-dt * 1.5); } else lampNow(dt); S.pulseAge += dt; S.hurt *= Math.exp(-dt * 3); if (blinks && S.t - S.endAt > 2.5) { newRun(); S.mode = 'run'; } return; }
+
+  var st = S.stats; st.time += dt;
+  if (blinks) release();
+  S.pulseAge += dt;
+  // light is gathered by calm, and the dark answers an unsteady lamp
+  S.charge = Math.min(1, S.charge + 0.145 * Math.pow(S.calm, 1.3) * dt);
+  if (S.charge >= 1 && !S.wasFull) { S.wasFull = true; S.fullAt = S.t; tone(660, 660, 0.5, 0.06, true); tone(990, 990, 0.7, 0.04, true); }
+  S.dark += (0.027 * Math.pow(1 - S.calm, 1.5) - 0.012 * S.calm) * dt; if (S.dark < 0) S.dark = 0;
+  // the descent
+  S.clench = !!clench;
+  var vWant = clench ? 0.38 : 1.12;
+  S.v += (vWant - S.v) * (1 - Math.exp(-dt / (clench ? 0.45 : 1.1)));
+  var before = S.depth; S.depth += S.v * dt;
+  // drift: stabilisers hold the centre only when the lamp is steady
+  var k = 1 - S.calm, ax = (Math.sin(S.t * 0.53) + Math.sin(S.t * 0.31 + 2)) * 0.42 * k, ay = (Math.cos(S.t * 0.47 + 1) + Math.sin(S.t * 0.23)) * 0.42 * k;
+  S.vel[0] += (ax - (0.5 + 2.6 * S.calm) * S.off[0] - 1.3 * S.vel[0]) * dt; S.vel[1] += (ay - (0.5 + 2.6 * S.calm) * S.off[1] - 1.3 * S.vel[1]) * dt;
+  S.off[0] += S.vel[0] * dt; S.off[1] += S.vel[1] * dt;
+  S.roll = 0.05 * S.off[0] + 0.012 * Math.sin(S.t * 0.7) * k;
+  var far = Math.hypot(S.off[0], S.off[1]);
+  if (far > 1.15) { S.hull -= 0.022 * dt * (far - 1.15) * 4; S.hurt = Math.max(S.hurt, 0.25); if (S.t - S.warnAt > 0.8) { scrapeSound(0.12); S.warnAt = S.t; } }
+  // narrowings
+  var nx = nextThroat();
+  if (nx) {
+    var dist = nx.z - S.depth;
+    if (!nx.seen && dist < S.reach * 0.9) { nx.seen = true; if (!S.toldThroat) { S.toldThroat = true; hint('A NARROWING AHEAD. CLENCH YOUR JAW TO BRAKE.'); } }
+    if (dist < 6 && dist > 0 && S.v > 0.5 && S.t - S.warnAt > Math.max(0.35, dist * 0.22)) { tone(196, 147, 0.22, 0.09, false); S.warnAt = S.t; }
+    if (before < nx.z && S.depth >= nx.z) {
+      nx.passed = true;
+      if (S.v > 0.55) { var dmg = 0.09 + 0.17 * (S.v - 0.55) / 0.57; S.hull -= dmg; S.hurt = 1; st.scrapes++; st.marks.push([st.time, 's']); scrapeSound(0.5); S.vel[0] += (Math.random() - 0.5) * 2.4; S.vel[1] += (Math.random() - 0.5) * 2.4; hint('TOO FAST. THE HULL TOOK IT.'); }
+      else { st.clean++; st.marks.push([st.time, 'c']); tone(330, 440, 0.25, 0.04, true); }
+    }
+  }
+  S.hurt *= Math.exp(-dt * 2.6);
+  lampNow(dt);
+  // the words
+  if (S.lineIdx < LINES.length && S.depth >= LINES[S.lineIdx][0]) { say(LINES[S.lineIdx][1], LINES[S.lineIdx][2]); S.lineIdx++; }
+  if (st.trace.length < st.time * 4) st.trace.push(S.calm);
+  if (S.hull <= 0) { S.hull = 0; finish('hull'); }
+  else if (S.dark >= 1) { S.dark = 1; finish('dark'); }
+  else if (S.depth >= GOAL) finish('arrived');
+  if (ac && !muted) {
+    var tt = ac.currentTime;
+    A.darkG.gain.setTargetAtTime(0.55 * S.dark * S.dark, tt, 0.2); A.darkF.frequency.setTargetAtTime(1500 + 1800 * S.dark, tt, 0.3);
+    A.chargeG.gain.setTargetAtTime(S.calm > 0.5 && S.charge < 1 ? 0.045 * S.calm : 0, tt, 0.25); A.chargeO.frequency.setTargetAtTime(150 + 260 * S.charge, tt, 0.1);
+    A.drone[0].frequency.setTargetAtTime(46 - 8 * S.depth / GOAL, tt, 0.5); A.drone[1].frequency.setTargetAtTime(46.6 - 8 * S.depth / GOAL, tt, 0.5);
+  }
+}
+function lampNow(dt) {
+  var c = S.calm, k = 1 - c;
+  var fl = 1 - k * 0.30 * (0.5 + 0.5 * Math.sin(S.t * 29) * Math.sin(S.t * 17.3 + 1) * Math.sin(S.t * 7.1));
+  if (S.drop > 0) S.drop -= dt; else if (c < 0.3 && Math.random() < dt * 1.4 * (0.3 - c) * 4) S.drop = 0.05 + Math.random() * 0.09;   // a guttering lamp drops out for an instant
+  if (S.drop > 0) fl *= 0.35;
+  S.lamp = (0.74 + 0.40 * c) * fl;
+  S.reach += ((10.5 + 16 * Math.pow(c, 0.8)) - S.reach) * (1 - Math.exp(-dt / 0.5));
+}
+
+/* --------------------------------------------------------------------- HUD */
+function T(s, x, y, col, align, size, sp, font, weight) {
+  hud.font = (weight || 400) + ' ' + (size || 10) + 'px ' + (font || MONO); hud.fillStyle = col; hud.textAlign = align || 'left'; hud.textBaseline = 'middle';
+  try { hud.letterSpacing = (sp === undefined ? 1.6 : sp) + 'px'; } catch (e) { /* older browsers */ }
+  hud.fillText(s, x, y);
+}
+function bar(x, y, w, v, col, label, val) {
+  T(label, x, y - 11, COL.lo, 'left', 8.5, 2.2);
+  T(val, x + w, y - 11, COL.hi, 'right', 10, 0.6);
+  hud.fillStyle = 'rgba(255,255,255,0.09)'; hud.fillRect(x, y, w, 2);
+  hud.fillStyle = col; hud.fillRect(x, y, Math.max(0, Math.min(1, v)) * w, 2);
+  hud.shadowColor = col; hud.shadowBlur = 8; hud.fillRect(x + Math.max(0, Math.min(1, v)) * w - 1, y - 2, 2, 6); hud.shadowBlur = 0;
+}
+function fade(since, hold, out) { var a = Math.min(1, since / 1.2); if (since > hold) a = Math.max(0, 1 - (since - hold) / (out || 1.5)); return a; }
+function drawHud() {
+  hud.setTransform(dpr, 0, 0, dpr, 0, 0); hud.clearRect(0, 0, W, Hh);
+  var dim = 1 - 0.75 * S.shut, i;
+  hud.globalAlpha = dim;
+  // title block
+  T('THE DESCENT', 40, 40, COL.hi, 'left', 14, 6.2, SANS, 600);
+  T('A LAMP, A SHAFT AND THREE SIGNALS', 40, 61, COL.lo, 'left', 9.5, 2);
+  // where the controls come from
+  var src = IN.live ? ('BENCH LIVE / ' + ({ sim: 'SIMULATOR', replay: 'RECORDING', serial: 'SERIAL', muse: 'MUSE' }[IN.msg.source] || String(IN.msg.source).toUpperCase())) : 'NO BENCH HEARD / KEYBOARD';
+  T(src, W - 40, 40, IN.live ? COL.acc : COL.mid, 'right', 9.5, 2.2);
+  T(IN.live ? (IN.viaSim ? 'YOUR KEYS GO THROUGH THE SIMULATOR AND ITS DETECTORS' : 'QUALITY ' + (IN.msg.quality || 0).toFixed(2) + (IN.msg.calibrated === false ? ' / NOT CALIBRATED' : '')) : 'OPEN THE BENCH IN ANOTHER WINDOW TO PLAY BY EEG',
+    W - 40, 58, COL.lo, 'right', 8.5, 1.8);
+  if (DEMO) T('DEMO: THE GAME IS PLAYING ITSELF', W - 40, 76, COL.amber, 'right', 8.5, 1.8);
+
+  if (S.mode === 'title') {
+    var a = Math.min(1, S.t / 1.5);
+    hud.globalAlpha = a;
+    T('THE DESCENT', W / 2, Hh * 0.36, COL.hi, 'center', 34, 16, SANS, 600);
+    T('YOU ARE LOWERED INTO A FLOODED SHAFT WITH ONE LAMP', W / 2, Hh * 0.36 + 44, COL.mid, 'center', 10.5, 3);
+    var y0 = Hh * 0.56, rows = [['EYES CLOSED', 'C', 'GATHERS LIGHT, AND STEADIES THE LAMP'], ['BLINK', 'SPACE', 'RELEASES WHAT YOU GATHERED'], ['JAW CLENCH', 'J', 'BRAKES, FOR THE NARROW PLACES']];
+    for (i = 0; i < 3; i++) {
+      T(rows[i][0], W / 2 - 150, y0 + i * 30, COL.hi, 'right', 10.5, 2.6);
+      hud.strokeStyle = '#3a3a3a'; hud.lineWidth = 1; var kw = rows[i][1].length > 1 ? 50 : 24; hud.strokeRect(W / 2 - 132.5, y0 + i * 30 - 10.5, kw, 21);
+      T(rows[i][1], W / 2 - 132 + kw / 2, y0 + i * 30 + 0.5, COL.mid, 'center', 9, 0.8);
+      T(rows[i][2], W / 2 - 60, y0 + i * 30, COL.mid, 'left', 10, 2.2);
+    }
+    T('THE LAMP FOLLOWS THE ALPHA RHYTHM, WHICH RISES WHEN THE EYES CLOSE. IT IS A SIGNAL, NOT A READING OF YOU.', W / 2, Hh * 0.56 + 112, COL.lo, 'center', 8.5, 1.8);
+    hud.globalAlpha = a * (0.55 + 0.45 * Math.sin(S.t * 2.2));
+    T('BLINK, OR PRESS SPACE, TO BEGIN', W / 2, Hh * 0.82, COL.acc, 'center', 10.5, 4);
+    hud.globalAlpha = a;
+    T('M  SOUND     F  FULL SCREEN     P  PAUSE     R  AGAIN', W / 2, Hh - 34, COL.lo, 'center', 8.5, 2);
+    hud.globalAlpha = 1; return;
+  }
+
+  // depth ladder
+  var rx = 40, ry = Hh * 0.26, rh = Hh * 0.46;
+  for (i = 0; i <= GOAL; i += 10) { var yy = ry + rh * i / GOAL; hud.fillStyle = i % 40 === 0 ? COL.lo : '#333'; hud.fillRect(rx, Math.round(yy), i % 40 === 0 ? 9 : 5, 1); if (i % 40 === 0) T(i + '', rx + 18, yy, COL.lo, 'left', 8.5, 1); }
+  for (i = 0; i < S.throats.length; i++) { var th = S.throats[i]; if (!th.seen && !th.passed) continue; hud.fillStyle = th.passed ? '#4a3d24' : COL.amber; hud.fillRect(rx - 6, Math.round(ry + rh * th.z / GOAL), 4, 1); }
+  var yd = ry + rh * Math.min(1, S.depth / GOAL);
+  hud.fillStyle = COL.acc; hud.shadowColor = COL.acc; hud.shadowBlur = 8; hud.fillRect(rx - 4, Math.round(yd), 17, 1); hud.shadowBlur = 0;
+  hud.fillStyle = 'rgba(0,0,0,0.75)'; hud.fillRect(rx + 16, yd - 9, 74, 18);
+  T(S.depth.toFixed(1) + ' M', rx + 20, yd, COL.acc, 'left', 11, 1);
+  T('DEPTH', rx, ry - 20, COL.lo, 'left', 8.5, 2.4);
+  T(S.v.toFixed(2) + ' M/S' + (S.clench ? '  BRAKING' : ''), rx, ry + rh + 22, S.clench ? COL.amber : COL.lo, 'left', 8.5, 2);
+
+  // the four gauges
+  var gw = Math.min(210, (W - 240) / 4 - 30), gap = 34, gx = W / 2 - (gw * 4 + gap * 3) / 2, gy = Hh - 46;
+  bar(gx, gy, gw, S.calm, COL.acc, 'CALM / ALPHA', S.calm.toFixed(2));
+  bar(gx + (gw + gap), gy, gw, S.charge, S.charge >= 1 ? '#ffffff' : COL.amber, 'LIGHT HELD', S.charge >= 1 ? 'FULL' : S.charge.toFixed(2));
+  bar(gx + 2 * (gw + gap), gy, gw, S.dark, COL.purple, 'THE DARK', S.dark.toFixed(2));
+  bar(gx + 3 * (gw + gap), gy, gw, S.hull, S.hull < 0.35 ? COL.red : COL.hi, 'HULL', Math.round(100 * S.hull) + ' %');
+  if (S.charge >= 1 && S.mode === 'run') { hud.globalAlpha = dim * (0.5 + 0.5 * Math.sin(S.t * 5)); T('BLINK TO RELEASE', gx + (gw + gap) + gw / 2, gy + 16, COL.hi, 'center', 8.5, 2.4); hud.globalAlpha = dim; }
+  // which control is live right now
+  var cx = W - 40, cy = Hh - 82, on = [S.calm > 0.55, S.pulseAge < 0.5, !!S.clench && S.mode === 'run'], names = ['EYES CLOSED', 'BLINK', 'JAW'];
+  for (i = 0; i < 3; i++) { T(names[i], cx - 16, cy + i * 18, on[i] ? COL.hi : COL.lo, 'right', 8.5, 2.2); hud.beginPath(); hud.arc(cx - 4, cy + i * 18, 3, 0, 6.3); hud.fillStyle = on[i] ? COL.acc : '#1c1c1c'; if (on[i]) { hud.shadowColor = COL.acc; hud.shadowBlur = 8; } hud.fill(); hud.shadowBlur = 0; }
+  hud.globalAlpha = 1;
+  if (S.shut > 0.5 && S.mode === 'run') { hud.globalAlpha = (S.shut - 0.5) * 2 * 0.55; T('EYES CLOSED', W / 2, Hh / 2 - 10, COL.mid, 'center', 10, 6); T('LISTEN', W / 2, Hh / 2 + 12, COL.lo, 'center', 8.5, 4); hud.globalAlpha = 1; }
+
+  // words
+  if (S.line && S.mode === 'run') { var al = fade(S.t - S.lineAt, 5.5, 2) * dim; if (al > 0) { hud.globalAlpha = al; T(S.line[0], W / 2, Hh * 0.74, COL.hi, 'center', 21, 5, SANS, 600); if (S.line[1]) T(S.line[1], W / 2, Hh * 0.74 + 30, COL.mid, 'center', 10, 3.4); hud.globalAlpha = 1; } }
+  if (S.hint && S.mode === 'run') { var ah = fade(S.t - S.hintAt, 3.5, 1.2) * dim; if (ah > 0) { hud.globalAlpha = ah; T(S.hint, W / 2, Hh * 0.19, COL.amber, 'center', 10.5, 3.4); hud.globalAlpha = 1; } }
+  if (S.mode === 'pause') T('PAUSED', W / 2, Hh / 2, COL.hi, 'center', 14, 10);
+
+  if (S.mode === 'end') {
+    var e = Math.min(1, (S.t - S.endAt) / 2.2), st = S.stats;
+    hud.globalAlpha = e * 0.72; hud.fillStyle = '#000'; hud.fillRect(0, 0, W, Hh); hud.globalAlpha = e;
+    var head = S.end === 'arrived' ? 'THE SHAFT OPENS' : S.end === 'dark' ? 'THE LAMP WENT OUT' : 'THE HULL GAVE WAY';
+    var sub = S.end === 'arrived' ? 'THERE IS NO FLOOR. ONLY ROOM, AND A LIGHT THAT IS NOT YOURS.' : 'AT ' + S.depth.toFixed(0) + ' METRES. THEY ARE HAULING YOU UP.';
+    T(head, W / 2, Hh * 0.30, COL.hi, 'center', 30, 12, SANS, 600);
+    T(sub, W / 2, Hh * 0.30 + 40, COL.mid, 'center', 10.5, 3.2);
+    var mm = Math.floor(st.time / 60), ss = Math.floor(st.time % 60), cols = [['DEPTH', S.depth.toFixed(0) + ' M'], ['TIME', mm + ':' + ('0' + ss).slice(-2)], ['LIGHT RELEASED', st.pulses === 1 ? 'ONCE' : st.pulses + ' TIMES'], ['NARROWINGS', st.clean + ' CLEAN, ' + st.scrapes + ' STRUCK'], ['HULL', Math.round(100 * S.hull) + ' %']];
+    var cw = 190, x0 = W / 2 - cw * cols.length / 2;
+    for (i = 0; i < cols.length; i++) { T(cols[i][0], x0 + cw * i + cw / 2, Hh * 0.47, COL.lo, 'center', 8.5, 2.4); T(cols[i][1], x0 + cw * i + cw / 2, Hh * 0.47 + 20, COL.hi, 'center', 12, 1.4); }
+    // the record of the lamp
+    var tw = Math.min(900, W - 240), tx = W / 2 - tw / 2, ty = Hh * 0.62, tH = 70, n = st.trace.length;
+    hud.strokeStyle = '#1f1f1f'; hud.lineWidth = 1; hud.strokeRect(tx + 0.5, ty + 0.5, tw, tH);
+    if (n > 2) {
+      hud.beginPath(); for (i = 0; i < n; i++) { var px = tx + tw * i / (n - 1), py = ty + tH - 4 - (tH - 8) * st.trace[i]; if (i) hud.lineTo(px, py); else hud.moveTo(px, py); }
+      hud.strokeStyle = COL.acc; hud.lineWidth = 1.2; hud.stroke();
+      for (i = 0; i < st.marks.length; i++) { var mx = tx + tw * st.marks[i][0] / st.time, k = st.marks[i][1]; hud.fillStyle = k === 'p' ? COL.hi : k === 's' ? COL.red : COL.amber; hud.fillRect(Math.round(mx), k === 'p' ? ty : ty + tH - 8, 1, 8); }
+    }
+    T('THE LAMP OVER THE DESCENT: ALPHA LEVEL, 0 TO 1. WHITE: LIGHT RELEASED. AMBER: A NARROWING PASSED. RED: ONE STRUCK.', W / 2, ty + tH + 18, COL.lo, 'center', 8.5, 1.6);
+    T('A RECORD OF A SIGNAL, NOT A MEASURE OF A PERSON.', W / 2, ty + tH + 34, COL.lo, 'center', 8.5, 1.6);
+    if (S.t - S.endAt > 2.5) { hud.globalAlpha = e * (0.55 + 0.45 * Math.sin(S.t * 2.2)); T('BLINK, OR PRESS SPACE, TO GO DOWN AGAIN', W / 2, Hh * 0.86, COL.acc, 'center', 10.5, 4); }
+    hud.globalAlpha = 1;
+  }
+}
+
+/* -------------------------------------------------------------------- frame */
+var last = 0, acc = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (!programReady()) {                                    // nothing moves until the shaft can be drawn
+    last = ts;
+    hud.setTransform(dpr, 0, 0, dpr, 0, 0); hud.clearRect(0, 0, W, Hh);
+    if (!failed) {
+      T('THE DESCENT', 40, 40, COL.hi, 'left', 14, 6.2, SANS, 600);
+      T('PREPARING THE LAMP', W / 2, Hh / 2 - 8, COL.mid, 'center', 11, 6);
+      T('THE FIRST TIME TAKES A FEW SECONDS', W / 2, Hh / 2 + 14, COL.lo, 'center', 8.5, 3);
+    }
+    return;
+  }
+  var dt = Math.min(0.05, Math.max(0.001, (ts - last) / 1000)); last = ts;
+  step(dt);
+  // hold sixty frames a second by giving up resolution first
+  if (dt > 0.021) slow++; else if (dt < 0.0175) fast++;
+  acc += dt;
+  fpsN++; fpsT += dt;
+  if (acc > 1.5) { fps = fpsN / fpsT; fpsN = 0; fpsT = 0; if (slow > 30 && scale > 0.34) { scale = Math.max(0.34, scale * 0.85); resize(); } else if (slow < 3 && fast > 60 && scale < BEST - 0.01) { scale = Math.min(BEST, scale * 1.08); resize(); } slow = fast = 0; acc = 0; }
+  var nx = S.throats.filter(function (t) { return t.z > S.depth - 6; }), a = nx[0] || { z: -999, tight: 0 }, b = nx[1] || { z: -999, tight: 0 };
+  var title = S.mode === 'title';
+  gl.uniform2f(U.uRes, glc.width, glc.height); gl.uniform1f(U.uTime, ts / 1000);
+  gl.uniform1f(U.uDepth, title ? 3 + (ts / 1000) * 0.25 : S.depth + 3);
+  gl.uniform1f(U.uLamp, title ? 0.62 + 0.05 * Math.sin(ts / 700) : S.lamp); gl.uniform1f(U.uReach, title ? 14 : S.reach);
+  gl.uniform1f(U.uDark, title ? 0.30 : S.dark); gl.uniform1f(U.uPulseAge, S.pulseAge); gl.uniform1f(U.uPulseAmp, S.pulseAge < 12 ? S.pulseAmp : 0);
+  gl.uniform1f(U.uShut, title ? 0 : S.shut); gl.uniform1f(U.uHurt, S.hurt); gl.uniform1f(U.uRoll, S.roll);
+  gl.uniform1f(U.uGlow, Math.max(0, Math.min(1, (S.depth - 205) / 35)));
+  gl.uniform2f(U.uOff, S.off[0], S.off[1]); gl.uniform4f(U.uThroat, a.z, a.tight, b.z, b.tight);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  drawHud();
+}
+requestAnimationFrame(frame);
+// For the tests in _work/tools.
+self.GAME = { state: function () { return S; }, input: IN, press: press, scale: function () { return scale; }, fps: function () { return fps; }, boot: function () { return { ready: ready, ms: Math.round(readyMs), parallel: !!par, waited: Math.round(performance.now() - bootAt) }; } };
+})();
+</script>
+</body>
+</html>
+
